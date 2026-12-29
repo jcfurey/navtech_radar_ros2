@@ -21,7 +21,7 @@ def seconds(stamp):
     return stamp.sec + stamp.nanosec * 1e-9
 
 
-def turn_sweeps(bag):
+def open_turn_bag(bag):
     info = yaml.safe_load((bag / 'metadata.yaml').read_text())['rosbag2_bagfile_information']
     start = info['starting_time']['nanoseconds_since_epoch']
     reader = rosbag2_py.SequentialReader()
@@ -35,6 +35,11 @@ def turn_sweeps(bag):
                                 encoder_size=legacy.EncoderSize, azimuth_samples=legacy.AzimuthSamples,
                                 expected_rotation_rate=legacy.ExpectedRotationRate, sample_bit_depth=16)
     config.header.frame_id = 'lester/navtech'
+    return reader, start, config
+
+
+def turn_sweeps(bag):
+    reader, start, config = open_turn_bag(bag)
     reader.set_filter(rosbag2_py.StorageFilter(topics=['/Navtech/FFTData', '/lester/odom']))
     reader.seek(start + 868_700_000_000)
     poses, group, sweeps = [], [], []

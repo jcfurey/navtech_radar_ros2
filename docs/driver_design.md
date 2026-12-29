@@ -152,19 +152,19 @@ values.
 
 ## Topics and QoS
 
-Current relative topic defaults (the topic parameters and ROS remapping can
-override these):
+Topic parameters and ROS remapping can override the relative names below.
 
-- `navtech_radar/configuration`: reliable, transient local, keep last 1; publish only when
-  the configuration changes.
-- `navtech_radar/fft/spoke`: sensor-data QoS, bounded queue; the lossless canonical stream.
-- `navtech_radar/fft/sweep`: reliable, volatile, depth 2; optional assembled output.
-- `navtech_radar/fft/image`: reliable, volatile, depth 2; the sweep image alone.
-- `navtech_radar/point_cloud`: sensor-data QoS; optional lossy peak selection.
-- `diagnostics`: standard ROS diagnostics for connection and packet health.
+| Topic | Default behavior |
+| --- | --- |
+| `navtech_radar/configuration` | Reliable, transient local, depth 1. Published on configuration changes. |
+| `navtech_radar/fft/spoke` | Full FFT data. External streams use best effort. Counted legacy bag playback uses reliable transport. |
+| `navtech_radar/fft/sweep`, `navtech_radar/fft/image` | Reliable, volatile, depth 4. The sweep also carries row metadata. |
+| `navtech_radar/fft/display`, `navtech_radar/fft/cartesian` | Reliable, volatile, depth 4. The renderer subscribes to the latest sweep. |
+| `navtech_radar/point_cloud`, `navtech_radar/scan` | Generated detections use sensor-data QoS. Set `reliable_detections:=true` for reliable readers. |
+| `diagnostics` | Standard ROS diagnostics for packet health, sweep assembly and deskew. |
 
-The node should expose configurable topic/frame names rather than retaining
-the legacy uppercase global names.
+See the [point cloud guide](point_cloud.md) for field offsets, timing and
+recording options. Bounded queues can still lose data under sustained load.
 
 ## Driver behavior
 

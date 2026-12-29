@@ -32,6 +32,9 @@ colcon test-result --verbose
 Set `bag` to the converted ROS 2 MCAP directory containing `metadata.yaml`.
 The launch plays only the two radar topics and recorded TF, publishes a clock,
 and starts a radar-frame RViz profile when requested.
+The launch allows 4 wall-clock seconds for discovery before playing a bag
+or file. Adjust `start_delay` for slow discovery or an already connected
+receiver. Short recordings can end before a late subscriber connects.
 
 ```bash
 ros2 launch navtech_radar_processing playback.launch.py bag:=/path/to/ros2_mcap rviz:=true
@@ -39,7 +42,9 @@ ros2 launch navtech_radar_processing playback.launch.py bag:=/path/to/ros2_mcap 
 
 The same launch accepts a bag recorded from the driver's two canonical topics.
 It rebuilds the sweeps, views, scans and clouds, including the last partial
-turn. Record TF alongside the radar when replay needs heading or deskew.
+turn. The bundled player also finishes the last turn of a legacy bag with
+an FFT message count in `metadata.yaml`. Record TF alongside the radar when
+replay needs heading or deskew.
 
 ```bash
 ros2 bag record -o radar_run --topics /navtech_radar/configuration /navtech_radar/fft/spoke /tf /tf_static
@@ -102,7 +107,11 @@ Each component has an isolated event-driven executor. The assembler detects
 peaks on independent rows using up to eight OpenMP threads, then builds the
 scan and cloud in encoder order. Dense CFAR stops selecting peaks once the cloud
 budget is full and the scan return is settled. Set `detection_threads:=1` for serial
-extraction or `implementation:=cpp` for separate C++ processes.
+extraction or `implementation:=cpp` for separate C++ processes. The launch sets
+`OMP_WAIT_POLICY=PASSIVE` for the assembler process or component container unless
+the calling environment already supplies a policy. When both raw topics have
+subscribers the assembler can publish the image and sweep concurrently. Both
+writes finish before it starts the next turn.
 
 ```bash
 ros2 launch navtech_radar_processing playback.launch.py implementation:=cpp_composed bag:=/path/to/ros2_mcap
@@ -137,7 +146,8 @@ history resets when configuration changes or timestamps move backward.
 These are lossy visualization products. `FftSweep`, `FftSpoke`, and the original
 `mono16` image are unmodified. Spoke-local detections have zero measured elevation. The visualizer requires a matching nonzero
 configuration version and supports up to 2048 azimuth rows and 16384 range bins.
-Image publishers and the sweep subscription use reliable, volatile QoS, depth 1.
+The display publishers retain four frames for retries. The visualizer's
+reliable, volatile subscription keeps only the latest sweep.
 The native visualizer renders each view only when that view has subscribers.
 
 ```bash
@@ -169,6 +179,20 @@ The assembler can publish both multiple detections per spoke as `PointCloud2`
 and one detection per bearing as `LaserScan`. Enable `publish_point_cloud` and/or
 `publish_scan`. Both use the input radar frame and raw FFT intensity units. Each spoke measures
 range and azimuth in its local z=0 plane.
+
+Playback enables both products by default. The cloud retains the original
+16-byte XYZI layout. Select `point_cloud_format:=extended` to add signed time
+offsets, measured range, raw encoder count, source bin, sweep row and timing
+and deskew flags to each point. The extended layout uses 32 bytes per point
+and requires FFT input. For a cloud-only pipeline add `scan:=false views:=false`.
+With no raw subscribers this avoids building the full sweep image. See the
+[point cloud guide](docs/point_cloud.md) for the field layout, a consumer
+example, tuning results and replay checks.
+
+```bash
+ros2 launch navtech_radar_processing playback.launch.py bag:=/path/to/ros2_mcap \
+  point_cloud_format:=extended min_range:=2.0 max_range:=120.0 max_points_per_spoke:=24
+```
 
 For mapping on a moving vehicle, set `deskew_fixed_frame` to a continuous
 odometry frame. Each cloud point is transformed from the radar pose at its
@@ -247,10 +271,12 @@ ros2 launch navtech_radar_processing playback.launch.py bag:=/path/to/ros2_mcap 
 ros2 launch navtech_radar_processing playback.launch.py bag:=/path/to/ros2_mcap peak_selection:=threshold
 ```
 
-Other extraction parameters are `cfar_training_cells`, `cfar_guard_cells`,
-`cfar_threshold_offset` and `min_peak_separation`; the TAMU launch prefixes
-these with `radar_`. Set a suitable intensity floor and CFAR offset for other
-sample depths or recordings. Scan/cloud publishers use sensor-data QoS and
+The standalone launch accepts `intensity_threshold`, `cfar_training_cells`,
+`cfar_guard_cells`, `cfar_threshold_offset`, `min_peak_separation`, `min_range`,
+`max_range` and `max_points_per_spoke`. The range gates affect detections.
+`azimuth_offset_degrees` applies to detections and displays. Set a suitable
+intensity floor and CFAR offset for other sample depths or recordings.
+Scan/cloud publishers default to sensor-data QoS and
 publish empty/all-no-detection results to clear previous sweeps.
 
 Eight-bit spokes use `recorded_threshold_8bit` (24) and
@@ -268,12 +294,26 @@ Diagnostics use the relative `diagnostics` topic. This follows ROS 2's
 The two legacy input defaults remain absolute to match existing bags; override
 the input topic parameters or use ROS remapping for other sources.
 
-Configuration uses reliable, transient-local QoS, depth 1. Spokes use
-best-effort, volatile QoS. The assembler defaults to a 1,024-spoke input queue
-and the legacy adapter to a 512-message input queue. Sweep and image
-outputs use reliable, volatile QoS, depth 2; optional point clouds use the
-sensor-data profile. "Lossless" describes the sample representation, not a
-guarantee of packet delivery over best-effort DDS.
+Configuration uses reliable, transient-local QoS, depth 1. External streams
+use best-effort, volatile spokes by default. For legacy bags with a known FFT
+count, launch enables reliable playback through the player, adapter and
+assembler. The legacy player and adapter input retain up to 2,048 messages
+per topic during reliable playback. The adapter input defaults to 512
+messages for external publishers. The adapter output retains 512 spokes
+and the assembler input retains 1,024. Sweep and image publishers use
+reliable, volatile QoS with a depth of four. Generated clouds and scans
+default to sensor-data QoS. For recording, select `reliable_detections:=true`
+and use reliable subscribers. Queues remain bounded and a slow consumer can
+delay playback. Check the received data and diagnostics to verify delivery.
+
+For offline extraction, `pace_playback:=true` lets the C++ player wait
+when it gets 512 spokes ahead of the assembler. This applies to counted
+canonical and legacy bags. It trades playback speed for fewer input drops
+when processing falls behind. The assembler reports its received count every
+64 spokes on the relative `navtech_radar/_playback_progress` topic. If the
+window stays full for two seconds, the player warns and continues at the
+requested rate. This option defaults to false. It is independent of the
+QoS offered to downstream cloud and scan subscribers.
 
 The adapter rejects malformed payload sizes, invalid timestamps and invalid
 configuration geometry. A spoke before the first configuration has version 0.
@@ -288,14 +328,22 @@ overflows, time discontinuities, and rows discarded by those resets. An
 initial or final partial turn contributes missing cells. A completely absent
 turn cannot be counted from its bearings. Compare these counters with the
 adapter's spoke count and the exported products to locate loss during playback.
+For counted bags, `bag_spoke_shortfall` stays zero during playback. After the
+source disappears and input goes idle, it reports how many recorded spokes
+never reached the assembler, including packets rejected by the legacy adapter.
+A nonzero shortfall keeps the diagnostic at WARN.
 `sweep_timing` describes the latest finalized turn and `deskew_skipped_timing`
-counts clouds skipped for insufficient timing.
+counts clouds skipped for insufficient timing. `clouds_generated`,
+`points_generated` and `empty_clouds` count the products built for subscribers
+before TF processing. `deskew_pending` indicates one cloud waiting for TF.
+`deskew_dropped` counts clouds abandoned during compensation, including
+timeouts, superseded clouds and resets.
 
 The assembler preserves the incoming frame. `output_frame` defaults to empty;
 if set, it requires that same input frame. It does not transform coordinates.
 Use TF for mounting transforms. The optional `azimuth_offset_degrees` adjusts
-derived scan/cloud bearings, not the canonical FFT data. Give the visualizer
-the same value to keep its Cartesian view aligned.
+derived scan/cloud bearings. The standalone playback launch gives the visualizer
+the same value and preserves the canonical FFT data.
 
 The TAMU workspace's provisional mount uses `radar_mount_roll=0.0` so the
 radar's +y axis remains leftward in the robot frame. A roll of approximately π
@@ -319,7 +367,9 @@ valid configuration active.
 
 Rows are stably sorted by encoder count and duplicates remain separate rows.
 `publish_partial_sweeps` defaults to true, subject to `minimum_spokes` (2).
-When false, each nominal angular cell must contain exactly one spoke, and each
+Playback of files and counted bags lowers the minimum to one so a final
+single spoke can be published. An external stream has no explicit end marker.
+With `publish_partial_sweeps:=false`, each angular cell must contain one spoke, and each
 ray must also fit its first-spoke-relative scan cell within a quarter cell.
 With a configuration, the supplied angle must agree with the encoder bearing
 within half an encoder tick across the 0° wrap. Derived products then use the
@@ -342,8 +392,11 @@ assembler retains it when the packet counter advances by one and the encoder
 advances by one angular cell within a half-cell tolerance. The raw timestamps
 preserve the inversion and the scan reports irregular timing. When rotation rate
 is unknown, backward time resets assembly and the forward-gap limit is
-`fallback_max_spoke_gap_sec` (default 1.0 s). A subsequent wrap or geometry
-change closes the pending final sweep.
+`fallback_max_spoke_gap_sec` (default 1.0 s). On open streams a subsequent
+wrap or geometry change closes the pending sweep. Counted bags also flush
+on the final input. If the legacy adapter rejected a row, the assembler
+finishes the remaining rows once the upstream player has disappeared and
+input has been idle for at least one wall-clock second.
 
 `max_buffered_spokes` (2048) and `max_range_bins` (16384) bound retained raw data
 to at most 64 MiB with the defaults, excluding DDS queues and output buffers.

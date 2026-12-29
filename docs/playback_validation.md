@@ -388,10 +388,161 @@ Both rows used the installed playback launch on localhost with Cyclone DDS. A se
 
 The original Python-paced benchmark on the same final build delivered all 96 turns at an offered 13.37 Hz when asked for 16 Hz. It remains useful for measuring time from an individual wrap publication to its last product. The native-player mode measures the complete C++ playback path and stages its temporary MCAP before timing.
 
+The current native-player mode uses the bag's exact spoke count and no
+closing wrap. The older measurements above used one extra spoke.
+
 ```bash
 export ROS_DOMAIN_ID=91 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
 python3 tools/stress_playback.py --synthetic dense --rotations 96 --hz 16 --composed --native-player
 ```
+
+## Point cloud and throughput checks
+
+The comparison used a Release build on ROS 2 Lyrical, a Threadripper 3970X
+and Cyclone DDS on localhost unless stated otherwise. The baseline is
+`7256c61` on the `cpp` branch.
+The [point cloud guide](point_cloud.md) covers the optional extended layout,
+the vehicle annotations and the independent motion check.
+
+### Delivery and CPU time
+
+The native player stress test sent 96 dense turns at 16 Hz with the same
+1,280-byte DDS fragment setting in both builds. A turn counted only when all
+six topics arrived with the expected stamp, both raw image hashes matched,
+and scan and cloud checks passed. The baseline delivered 96 messages on
+every topic, but only 17 complete turns in that run. The assembler missed
+3,422 bearing cells. Three consecutive runs with concurrent raw writes and
+passive OpenMP waiting delivered 96/96 each with zero missing cells. Measured
+rates were 16.04–16.05 Hz. Data delivery depends on the host and DDS profile.
+
+With extended clouds, the native stress test checked 1,843,200 points across
+96 turns, including encoder, row, bin intensity, range, time and flags.
+A separate run through `playback.launch.py` used a legacy MCAP without a
+closing wrap packet. All 38,400 spokes contributed to 96 complete turns.
+A cloud-only replay of 76,800 TAMU spokes with `views:=false scan:=false`
+delivered 192 clouds at 16 Hz without a sweep subscriber. The finite player
+used 4× playback with 4 Hz source timestamps, including repeated copies of
+the same configuration.
+
+### Recorded point cloud checks
+
+One accelerated TAMU trial on a busy host with Fast DDS reported the
+timestamp of row 27 as the start of turn 62. The checker exited at the
+first mismatch, so final counters were unavailable. The cause remains
+unconfirmed. A separate C++ recorder then captured full runs with pacing.
+Two Fast DDS runs, one Cyclone DDS run and Fast DDS repeats limited to one
+and two CPUs all produced identical timestamps and extended point data.
+Across 192 turns, all 153,883 returns matched their FFT source row,
+intensity, encoder, range and time. Maximum horizontal rounding error was
+0.0000069 m. All five runs reported zero missing cells or shortfall.
+
+For the 18 RADIATE fog frames with an intensity floor of 48, the C++
+recorder captured one configuration and all 7,200 canonical FFT spokes.
+Replaying the resulting MCAP with pacing reproduced all 90,166 extended
+points and cloud timestamps byte-for-byte.
+
+### Middleware and playback queues
+
+In three Fast DDS runs at 16 Hz with extended clouds and reliable detections,
+the original queue sizes yielded 94, 92 and 93 complete turns out of 96.
+With a history of 2,048 messages on the reliable legacy input and four
+frames on the sweep and image publishers, all three repeats yielded 96/96.
+Peak component container RSS was 94.1–98.8 MiB in those runs. Larger
+histories can retain more memory during backpressure. Slow readers and
+different DDS settings can still cause loss.
+
+With the previous two-second delay, short recordings could finish before
+Fast DDS discovered all readers. The launch default is now four seconds.
+Set `start_delay` to suit the host. Start readers first and check their
+counts and diagnostics after playback.
+
+### Playback under CPU contention
+
+In the 96-turn test with extended clouds and reliable readers, both DDS
+implementations delivered all six products at 4 Hz. Both also delivered
+96 complete turns at 16 Hz in isolation. When the host was busy, the
+assembler fell behind at 16 Hz and lost spokes even with reliable QoS.
+The native player's optional pacing limits the number of outstanding
+spokes. Its feedback covers input callbacks up to the assembler. Slow
+downstream readers can still miss output.
+
+To reproduce contention, the player, pipeline and consumer shared two or
+four logical CPUs. The source had 48 dense turns with 19,200 spokes. The
+requested rate was 16 Hz on Cyclone DDS. Results varied with CPU scheduling.
+
+| CPU set | Pacing | Assembler received | Complete turns | All-output rate |
+| --- | --- | ---: | ---: | ---: |
+| 2,3 | Off | 12,271 | 7/48 | 9.99 Hz |
+| 2,3 | On | 19,200 | 48/48 | 9.62 Hz |
+| 2,3,4,5 | Off | 18,400 | 32/48 | 9.87 Hz |
+| 2,3,4,5 | On | 19,200 | 48/48 | 15.27 Hz |
+
+With pacing and the full CPU set, both DDS implementations delivered
+96/96 extended clouds and matching products at both 4 Hz and 16 Hz.
+Each run verified 1,843,200 points with no missing bearing cells.
+
+The tool returns a failure below 95% of the requested speed, including
+when all turns arrived. It measures speed between the first and last
+complete turns. Check the count separately. Choose CPUs available on
+your machine and omit `--pace-playback` to compare.
+
+```bash
+export ROS_DOMAIN_ID=91 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
+OMP_WAIT_POLICY=PASSIVE taskset --cpu-list 2,3 python3 tools/stress_playback.py \
+  --synthetic dense --rotations 48 --hz 16 --composed --native-player \
+  --point-cloud-format extended --reliable-detections --pace-playback
+```
+
+### Paired CPU comparison
+
+For a separate paired comparison, `tools/compare_playback.py`'s
+`run_pipeline` fed the same 32 complete TAMU turns to the C++ executables
+from each build. The feeder waited for the raw sweep, image, cloud and scan
+at each wrap. Four runs per build alternated order. The revised build used
+`OMP_WAIT_POLICY=PASSIVE`, matching the launch default. All raw data, scan
+values and XYZI bytes matched. Median assembler CPU time fell from 4.205 s
+to 3.320 s. Adapter CPU time was 1.840 s and 1.835 s, respectively. Median
+elapsed time fell from 3.987 s to 3.109 s. This test includes serialization
+and a waiting consumer.
+
+### Isolated peak detection
+
+The following timings cover `PeakDetector::select` alone on one pinned core
+with GCC `-O3`, the default CFAR settings and both scan and cloud enabled.
+Each entry is the median of six runs, each using nine timed passes after
+warmup. The selected indices and counts matched the baseline. The seeded
+synthetic cases use 400 rows of 6,000 bins, either below threshold or uniform
+across the 16-bit range.
+
+| Input | Baseline ms/turn | Revised ms/turn |
+| --- | ---: | ---: |
+| TAMU, 32 turns | 0.665 | 0.635 |
+| RADIATE tiny_foggy, 18 turns | 1.613 | 0.959 |
+| Synthetic quiet | 0.430 | 0.436 |
+| Synthetic dense | 18.554 | 11.578 |
+
+Dense rows benefit most from compacting local maxima and comparing integer
+CFAR sums directly. Sparse and fractional-offset cases retain floating-point
+comparisons. A separate sanitizer run compared 54,000 selections with the
+baseline, covering scan-only, cloud-only and combined output, variable row
+widths up to 65,535 bins, thresholds, offsets, separation and point limits.
+All matched under AddressSanitizer and UndefinedBehaviorSanitizer.
+
+### Native cloud-only benchmark
+
+The [C++ test](../navtech_radar_processing/test/test_point_cloud.cpp)
+checks a full-width 65,535-bin row, CFAR equality and the extended layout
+using ROS field iterators. Its optional `--benchmark` measures the detector
+and cloud packing separately on one worker. It omits the scan, OpenMP,
+TF, transport and external consumers. Run it with a Release build and
+`BUILD_TESTING=ON` as described in the [point cloud guide](point_cloud.md#repeat-the-checks).
+
+With 400 dense rows of 6,000 16-bit bins, the detector selected 19,200
+points in 12.070 ms. Packing them took 0.122 ms for XYZI and 0.179 ms
+for extended fields. On the quiet fixture selection took 0.584 ms.
+Each value is the median of five runs pinned to one CPU, each reporting
+the median of nine passes after warmup. The extended layout doubles the
+payload, so transport overhead depends on the middleware and subscribers.
 
 ## Filtered point cloud validation
 

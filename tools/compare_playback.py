@@ -228,7 +228,7 @@ def check_boundary_loss(bag):
 
 
 def check_filtered_cloud(cloud, fft, encoders, encoder_size, spacing, offset=0.,
-                         *, eight_bit=False, cfar=True):
+                         *, eight_bit=False, cfar=True, threshold=None):
     """Predict the complete default planar cloud from the source rows, including its point budget."""
     from sensor_msgs.msg import PointField
     from sensor_msgs_py.point_cloud2 import read_points
@@ -239,7 +239,9 @@ def check_filtered_cloud(cloud, fft, encoders, encoder_size, spacing, offset=0.,
     assert cloud.height == 1 and cloud.point_step == 16 and cloud.is_dense
     assert len(cloud.data) == cloud.row_step == 16*cloud.width
 
-    threshold, excess = (24, 12.) if eight_bit else (22000, 3000.)
+    if threshold is None:
+        threshold = 24 if eight_bit else 22000
+    excess = 12. if eight_bit else 3000.
     distances = np.arange(fft.shape[1])*spacing + offset
     window = np.flatnonzero((distances >= 2.) & (distances <= 200.))
     margin = 20 if cfar else 1
