@@ -8,6 +8,7 @@
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <numeric>
 #include <optional>
 #include <stdexcept>
@@ -76,11 +77,17 @@ public:
       const int block_end = std::min(begin + block_size, end);
       if (*std::max_element(data + begin, data + block_end) < p.threshold)
         continue;
+      // Compact candidates without unpredictable branches on noisy rows.
+      // At most one index is written per input, including the short tail.
+      std::array<int, block_size> candidates;
+      int count = 0;
       for (int i = begin; i < block_end; ++i) {
         const auto value = data[i];
-        if (value >= p.threshold && value > data[i - 1] && value >= data[i + 1])
-          bins_.push_back(i);
+        candidates[count] = i;
+        count += (value >= p.threshold) & (value > data[i - 1]) &
+                 (value >= data[i + 1]);
       }
+      bins_.insert(bins_.end(), candidates.begin(), candidates.begin() + count);
     }
     if (p.cfar && !bins_.empty()) {
       // Sum the training windows directly for sparse peaks. A prefix sum
@@ -93,17 +100,33 @@ public:
         for (int i = first - margin; i < end + margin; ++i)
           sums_[i + 1] = sums_[i] + samples[i];
       }
-      auto rejected = [&](int i) {
-        const auto sum =
-            dense ? (sums_[i - p.guard] - sums_[i - margin]) +
-                        (sums_[i + margin + 1] - sums_[i + p.guard + 1])
-                  : std::accumulate(data + i - margin, data + i - p.guard, 0u) +
-                        std::accumulate(data + i + p.guard + 1,
-                                        data + i + margin + 1, 0u);
-        return data[i] <= double(sum) / (2 * p.training) + p.cfar_offset;
+      auto training_sum = [&](int i) {
+        return dense ? (sums_[i - p.guard] - sums_[i - margin]) +
+                           (sums_[i + margin + 1] - sums_[i + p.guard + 1])
+                     : std::accumulate(data + i - margin, data + i - p.guard,
+                                       0u) +
+                           std::accumulate(data + i + p.guard + 1,
+                                           data + i + margin + 1, 0u);
       };
-      bins_.erase(std::remove_if(bins_.begin(), bins_.end(), rejected),
-                  bins_.end());
+      const uint32_t cells = 2 * p.training;
+      if (dense && p.cfar_offset <= UINT16_MAX &&
+          p.cfar_offset == std::trunc(p.cfar_offset)) {
+        // Integral offsets allow an exact comparison in summed units.
+        // At most 2048 training cells, so even sum + bias fits uint32_t.
+        const auto bias = cells * static_cast<uint32_t>(p.cfar_offset);
+        size_t kept = 0;
+        for (int i : bins_) {
+          bins_[kept] = i;
+          kept += data[i] * cells > training_sum(i) + bias;
+        }
+        bins_.resize(kept);
+      } else {
+        auto rejected = [&](int i) {
+          return data[i] <= double(training_sum(i)) / cells + p.cfar_offset;
+        };
+        bins_.erase(std::remove_if(bins_.begin(), bins_.end(), rejected),
+                    bins_.end());
+      }
     }
     const int separation = static_cast<int>(
         std::ceil(std::min(double(width), p.separation / axis.spacing)));
@@ -174,7 +197,8 @@ public:
 
 private:
   std::vector<int> bins_;
-  std::vector<uint64_t> sums_;
+  // A row contains at most 65535 samples, each at most 65535.
+  std::vector<uint32_t> sums_;
   std::vector<uint8_t> blocked_;
   std::vector<uint32_t> priority_;
 };
@@ -184,37 +208,78 @@ inline bool big_endian() {
   return *reinterpret_cast<const uint8_t *>(&word) == 0;
 }
 
-inline Cloud empty_cloud(const std_msgs::msg::Header &header) {
-  Cloud cloud;
-  cloud.header = header;
-  cloud.height = 1;
-  cloud.point_step = 4 * sizeof(float);
-  cloud.is_dense = true;
-  cloud.is_bigendian = big_endian();
-  for (auto name : {"x", "y", "z", "intensity"}) {
-    sensor_msgs::msg::PointField f;
+// Extended returns keep XYZI at the original offsets. Source measurements and
+// timestamps stay in acquisition coordinates even when deskew changes XYZ.
+constexpr uint16_t cloud_time_valid = 1;
+constexpr uint16_t cloud_deskewed = 2;
+constexpr uint16_t cloud_receipt_time = 4;
+struct PointSource {
+  float time, range;
+  uint16_t encoder, range_bin, sweep_row, flags;
+};
+static_assert(sizeof(PointSource) == 16);
+
+inline Cloud::UniquePtr empty_cloud(const std_msgs::msg::Header &header,
+                                    bool extended) {
+  auto cloud = std::make_unique<Cloud>();
+  cloud->header = header;
+  cloud->height = 1;
+  cloud->is_dense = true;
+  cloud->is_bigendian = big_endian();
+  cloud->fields.reserve(extended ? 10 : 4);
+  using Field = sensor_msgs::msg::PointField;
+  auto add = [&](const char *name, uint8_t type) {
+    auto &f = cloud->fields.emplace_back();
     f.name = name;
-    f.offset = cloud.fields.size() * sizeof(float);
+    f.offset = cloud->point_step;
     f.count = 1;
-    f.datatype = f.FLOAT32;
-    cloud.fields.push_back(std::move(f));
+    f.datatype = type;
+    cloud->point_step +=
+        type == Field::FLOAT32 ? sizeof(float) : sizeof(uint16_t);
+  };
+  for (auto name : {"x", "y", "z", "intensity"})
+    add(name, Field::FLOAT32);
+  if (extended) {
+    for (auto name : {"time", "range"})
+      add(name, Field::FLOAT32);
+    for (auto name : {"encoder", "range_bin", "sweep_row", "flags"})
+      add(name, Field::UINT16);
   }
   return cloud;
 }
 
 inline void append_points(Cloud &cloud, const Spoke &s,
                           const std::vector<int> &bins, const RangeAxis &axis,
-                          double offset) {
+                          double offset, size_t row, uint16_t flags) {
   const double bearing = ros_bearing(s.azimuth_angle, offset);
   const double x = std::cos(bearing), y = std::sin(bearing);
   auto pos = cloud.data.size();
   cloud.data.resize(pos + bins.size() * cloud.point_step);
+  // Subtract integer stamps before converting to seconds, including on
+  // recordings whose row times are not monotone in encoder order.
+  float dt = 0;
+  if (cloud.point_step > 16 && (flags & cloud_time_valid)) {
+    dt = (nanoseconds(s.header.stamp) - nanoseconds(cloud.header.stamp)) * 1e-9;
+    if (!s.ntp_seconds && !s.ntp_split_seconds &&
+        s.host_stamp == s.header.stamp)
+      flags |= cloud_receipt_time;
+  }
   for (const auto i : bins) {
     const double r = axis.metres(i);
     const std::array<float, 4> point = {static_cast<float>(r * x),
                                         static_cast<float>(r * y), 0,
                                         static_cast<float>(s.data[i])};
-    std::memcpy(cloud.data.data() + pos, point.data(), cloud.point_step);
+    auto *dst = cloud.data.data() + pos;
+    std::memcpy(dst, point.data(), sizeof(point));
+    if (cloud.point_step > sizeof(point)) {
+      const PointSource source{dt,
+                               static_cast<float>(r),
+                               s.azimuth,
+                               static_cast<uint16_t>(i),
+                               static_cast<uint16_t>(row),
+                               flags};
+      std::memcpy(dst + sizeof(point), &source, sizeof(source));
+    }
     pos += cloud.point_step;
   }
   cloud.width += bins.size();

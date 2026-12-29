@@ -8,7 +8,10 @@
 #include "rclcpp/rclcpp.hpp"
 #include "rclcpp_components/register_node_macro.hpp"
 #include "sensor_msgs/msg/image.hpp"
+#include "std_msgs/msg/u_int64.hpp"
 #include <deque>
+#include <future>
+#include <limits>
 #include <memory>
 #include <omp.h>
 #include <optional>
@@ -37,6 +40,13 @@ public:
     max_rows_ = param("max_buffered_spokes", 2048);
     max_bins_ = param("max_range_bins", 16384);
     publish_cloud_ = param("publish_point_cloud", false);
+    const auto format = param<std::string>("point_cloud_format", "xyzi");
+    extended_ = format == "extended";
+    if (format != "xyzi" && !extended_)
+      throw std::invalid_argument(
+          "point_cloud_format must be xyzi or extended");
+    if (extended_ && max_rows_ > UINT16_MAX + 1)
+      throw std::invalid_argument("extended clouds require at most 65536 rows");
     publish_scan_ = param("publish_scan", false);
     offset_ = param("azimuth_offset_degrees", 0.0) * (tau / 360.0);
     wrap_ = param("wrap_threshold_degrees", 180.0) * (tau / 360.0);
@@ -54,6 +64,7 @@ public:
                  selection == "nearest"};
     const auto depth = param("input_queue_depth", 1024);
     bag_spokes_ = param<int64_t>("bag_spoke_count", 0);
+    bag_source_ = param<std::string>("bag_source_topic", "");
     if (bag_spokes_ < 0)
       throw std::invalid_argument("negative bag_spoke_count");
     const auto &p = settings_;
@@ -72,20 +83,33 @@ public:
       throw std::invalid_argument(
           "invalid sweep geometry, frame, or queue limits");
     if (!(p.min_range >= 0 && p.max_range > p.min_range) ||
-        !std::isfinite(p.max_range) || !std::isfinite(p.separation) ||
-        p.separation < 0 || !std::isfinite(p.cfar_offset) ||
-        p.cfar_offset < 0 || p.threshold < 0 || p.threshold > UINT16_MAX ||
-        p.cloud_limit < 0 || p.training < 1 || p.training > 1024 ||
-        p.guard < 0 || p.guard > 1024)
+        p.max_range > std::numeric_limits<float>::max() ||
+        !std::isfinite(p.separation) || p.separation < 0 ||
+        !std::isfinite(p.cfar_offset) || p.cfar_offset < 0 || p.threshold < 0 ||
+        p.threshold > UINT16_MAX || p.cloud_limit < 0 || p.training < 1 ||
+        p.training > 1024 || p.guard < 0 || p.guard > 1024)
       throw std::invalid_argument("invalid detection settings");
+    // PointCloud2::row_step is uint32. Local maxima exclude the two
+    // endpoints and cannot be adjacent, even with suppression disabled.
+    const int peak_bound = (max_bins_ - 1) / 2;
+    const int per_row =
+        p.cloud_limit ? std::min(peak_bound, p.cloud_limit) : peak_bound;
+    if (publish_cloud_ &&
+        uint64_t(max_rows_) * per_row * (extended_ ? 32 : 16) > UINT32_MAX)
+      throw std::invalid_argument("cloud can exceed row_step, reduce "
+                                  "max_points_per_spoke or sweep limits");
 
+    // Leave room for retransmission while the next large image is in flight.
     sweeps_ = create_publisher<Sweep>(
-        param<std::string>("sweep_topic", "navtech_radar/fft/sweep"), 2);
+        param<std::string>("sweep_topic", "navtech_radar/fft/sweep"), 4);
     images_ = create_publisher<Image>(
-        param<std::string>("image_topic", "navtech_radar/fft/image"), 2);
+        param<std::string>("image_topic", "navtech_radar/fft/image"), 4);
+    auto detection_qos = rclcpp::SensorDataQoS();
+    if (param("reliable_detections", false))
+      detection_qos.reliable();
     clouds_ = create_publisher<Cloud>(
         param<std::string>("point_cloud_topic", "navtech_radar/point_cloud"),
-        rclcpp::SensorDataQoS());
+        detection_qos);
     const auto fixed = param<std::string>("deskew_fixed_frame", "");
     if (fixed.find('/') == 0)
       throw std::invalid_argument(
@@ -93,8 +117,7 @@ public:
     if (publish_cloud_ && !fixed.empty())
       deskew_ = std::make_unique<CloudDeskew>(*this, fixed, clouds_);
     scans_ = create_publisher<Scan>(
-        param<std::string>("scan_topic", "navtech_radar/scan"),
-        rclcpp::SensorDataQoS());
+        param<std::string>("scan_topic", "navtech_radar/scan"), detection_qos);
     const int threads =
         param("detection_threads", std::min(8, omp_get_max_threads()));
     if (threads < 1 || threads > 32)
@@ -121,6 +144,9 @@ public:
       return;
     }
     bag_queue_limit_ = depth;
+    if (bag_spokes_ && param("pace_playback", false))
+      progress_ = create_publisher<std_msgs::msg::UInt64>(
+          "navtech_radar/_playback_progress", 1);
     configs_ = create_subscription<Config>(
         param<std::string>("configuration_topic",
                            "navtech_radar/configuration"),
@@ -153,6 +179,13 @@ public:
           bag_queue_.push_back(std::move(s));
           last_bag_input_ = std::chrono::steady_clock::now();
           drain_bag();
+          // Count callbacks even for invalid spokes. The player needs to
+          // know when there is space again in the bounded input queue.
+          if (progress_ && received_spokes_ % 64 == 0) {
+            std_msgs::msg::UInt64 progress;
+            progress.data = received_spokes_;
+            progress_->publish(progress);
+          }
         });
   }
 
@@ -439,34 +472,61 @@ private:
                        [&](const auto &s) { return s->header.stamp == stamp; });
   }
 
+  uint64_t check_bag_end() {
+    const auto expected = static_cast<uint64_t>(bag_spokes_);
+    if (!expected || !spokes_ ||
+        (received_spokes_ >= expected && bag_queue_.empty()))
+      return 0;
+    // A legacy adapter stays alive after its upstream bag has ended. Also
+    // watch for a player that exited without sending any usable spokes.
+    const auto publishers = bag_source_.empty() ? spokes_->get_publisher_count()
+                                                : count_publishers(bag_source_);
+    if (publishers) {
+      saw_bag_source_ = true;
+      return 0;
+    }
+    if ((!saw_bag_source_ && !received_spokes_) ||
+        std::chrono::steady_clock::now() - last_bag_input_ <=
+            std::chrono::seconds(1))
+      return 0;
+    drain_bag(true);
+    return expected - std::min(received_spokes_, expected);
+  }
+
   void report() {
-    if (bag_spokes_ && (!bag_queue_.empty() || !pending_.empty()) &&
-        std::chrono::steady_clock::now() - last_bag_input_ >
-            std::chrono::seconds(1) &&
-        spokes_->get_publisher_count() == 0)
-      drain_bag(true);
+    const auto shortfall = check_bag_end();
     Diagnostics msg;
     msg.header.stamp = now();
     auto &s = msg.status.emplace_back();
     s.name = std::string(get_fully_qualified_name()) + ": sweep assembly";
     s.hardware_id = config_ ? config_->header.frame_id : "navtech";
     const auto losses = missing_cells_ + rejected_spokes_ + discarded_spokes_;
+    const auto dropped = deskew_ ? deskew_->dropped() : 0;
+    const bool tf_warning = dropped != previous_drops_;
     const bool timing_warning =
         deskew_ && timing_ != "per-spoke" && timing_ != "unknown";
-    s.level = timing_warning || losses != previous_losses_ ? s.WARN : s.OK;
-    s.message = timing_warning ? "Deskew requires per-spoke timestamps"
+    s.level =
+        shortfall || timing_warning || tf_warning || losses != previous_losses_
+            ? s.WARN
+            : s.OK;
+    s.message = shortfall ? "Bag ended before all recorded spokes arrived"
+                : timing_warning ? "Deskew requires per-spoke timestamps"
+                : tf_warning     ? "Dropped cloud during deskew"
                 : losses != previous_losses_
                     ? "Incomplete or rejected radar input"
                     : "Sweep assembly";
     previous_losses_ = losses;
+    previous_drops_ = dropped;
     auto add = [&](const char *key, const std::string &value) {
       auto &kv = s.values.emplace_back();
       kv.key = key;
       kv.value = value;
     };
     add("received_spokes", std::to_string(received_spokes_));
-    if (bag_spokes_)
+    if (bag_spokes_) {
       add("bag_spoke_count", std::to_string(bag_spokes_));
+      add("bag_spoke_shortfall", std::to_string(shortfall));
+    }
     add("rejected_spokes", std::to_string(rejected_spokes_));
     add("missing_bearing_cells", std::to_string(missing_cells_));
     add("buffer_resets", std::to_string(buffer_resets_));
@@ -474,6 +534,11 @@ private:
     add("discarded_buffered_spokes", std::to_string(discarded_spokes_));
     add("sweep_timing", timing_);
     add("deskew_skipped_timing", std::to_string(deskew_skipped_));
+    add("deskew_dropped", std::to_string(dropped));
+    add("deskew_pending", deskew_ && deskew_->pending() ? "1" : "0");
+    add("clouds_generated", std::to_string(clouds_generated_));
+    add("empty_clouds", std::to_string(empty_clouds_));
+    add("points_generated", std::to_string(points_generated_));
     diagnostics_->publish(msg);
   }
 
@@ -547,6 +612,12 @@ private:
     image.encoding = "mono16";
     image.step = image.width * 2;
     image.data.resize(static_cast<size_t>(image.step) * image.height);
+    if (want_sweep) {
+      sweep->encoder_values.reserve(image.height);
+      sweep->sweep_counters.reserve(image.height);
+      sweep->timestamps.reserve(image.height);
+      sweep->host_stamps.reserve(image.height);
+    }
     auto *out = image.data.data();
     for (const auto &s : pending_) {
       if (!big_endian())
@@ -564,8 +635,17 @@ private:
         sweep->host_stamps.push_back(s->host_stamp);
       }
     }
-    if (want_image)
-      images_->publish(image);
+    // Both raw topics can carry several megabytes per turn. Dispatch their
+    // independent DDS writes concurrently, with no queue across turns.
+    std::future<void> image_write;
+    if (want_image && want_sweep) {
+      image_write = std::async(
+          [pub = images_, copy = std::make_unique<Image>(image)]() mutable {
+            pub->publish(std::move(copy));
+          });
+    } else if (want_image) {
+      images_->publish(std::make_unique<Image>(std::move(image)));
+    }
     if (want_sweep) {
       sweep->header = first.header;
       sweep->end_stamp = end;
@@ -575,11 +655,13 @@ private:
       sweep->range_resolution = resolution_;
       sweeps_->publish(std::move(sweep));
     }
+    if (image_write.valid())
+      image_write.get();
   }
 
   void publish_detections(const Spoke &first) {
     std::optional<ScanBuilder> scan;
-    std::optional<Cloud> cloud;
+    Cloud::UniquePtr cloud;
     if (publish_scan_ && scans_->get_subscription_count())
       scan.emplace(first, count_, axis_,
                    config_ ? config_->expected_rotation_rate : 0, offset_,
@@ -591,25 +673,39 @@ private:
         RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
                              "Skipping deskewed cloud: %s", timing_.c_str());
       } else
-        cloud = empty_cloud(first.header);
+        cloud = empty_cloud(first.header, extended_);
     }
     if (!scan && !cloud)
       return;
     std::vector<SpokePoints> spans;
-    // A detector owns its CFAR scratch. Work across independent rows, then
-    // apply duplicate-ray selection and append points in original encoder
-    // order. Bound temporary bin lists even for large, dense rotations.
-    constexpr size_t batch = 128;
+    if (cloud && deskew_)
+      spans.reserve(pending_.size());
+    const uint16_t flags = (timing_ == "per-spoke" ? cloud_time_valid : 0) |
+                           (deskew_ ? cloud_deskewed : 0);
+    // Each worker owns its scratch. Select a typical sweep in one parallel
+    // region, then merge in encoder order. Chunk large or uncapped clouds.
+    constexpr size_t index_budget = 256 * 1024;
+    const size_t limit = settings_.cloud_limit;
+    const bool chunk =
+        cloud && (!limit || limit > index_budget / pending_.size());
+    const size_t batch = chunk ? 128 : pending_.size();
     for (size_t start = 0; start < pending_.size(); start += batch) {
       int rows = std::min(batch, pending_.size() - start);
-      selected_.resize(rows);
+      if (selected_.size() < size_t(rows))
+        selected_.resize(rows);
 #pragma omp parallel for schedule(static)                                      \
     num_threads(detectors_.size()) if (rows >= 32 && detectors_.size() > 1)
       for (int i = 0; i < rows; ++i) {
         const auto &s = *pending_[start + i];
         detectors_[omp_get_thread_num()].select(
             s.data, axis_, s.sample_bit_depth == 8 ? settings_8bit_ : settings_,
-            scan.has_value(), cloud.has_value(), selected_[i]);
+            scan.has_value(), bool(cloud), selected_[i]);
+      }
+      if (cloud && start == 0) {
+        size_t points = 0;
+        for (int i = 0; i < rows; ++i)
+          points += selected_[i].cloud_bins.size();
+        cloud->data.reserve(points * cloud->point_step);
       }
       for (int i = 0; i < rows; ++i) {
         const auto &s = pending_[start + i];
@@ -617,17 +713,22 @@ private:
         if (scan)
           scan->add(*s, detection.scan_bin, axis_, settings_.nearest);
         if (cloud && !detection.cloud_bins.empty()) {
-          append_points(*cloud, *s, detection.cloud_bins, axis_, offset_);
+          append_points(*cloud, *s, detection.cloud_bins, axis_, offset_,
+                        start + i, flags);
           if (deskew_)
             spans.push_back({s->header.stamp, cloud->width});
         }
       }
     }
     if (cloud) {
+      ++clouds_generated_;
+      points_generated_ += cloud->width;
+      if (!cloud->width)
+        ++empty_clouds_;
       if (deskew_)
-        deskew_->submit(std::move(*cloud), std::move(spans));
+        deskew_->submit(std::move(cloud), std::move(spans));
       else
-        clouds_->publish(*cloud);
+        clouds_->publish(std::move(cloud));
     }
     if (scan) {
       const auto &msg = scan->finish(timing_ == "per-spoke");
@@ -636,20 +737,23 @@ private:
     }
   }
 
-  std::string frame_;
+  std::string frame_, bag_source_;
   double resolution_, offset_, wrap_, fallback_gap_;
   int count_, minimum_, max_rows_, max_bins_;
-  bool partial_, publish_cloud_, publish_scan_;
+  bool partial_, publish_cloud_, publish_scan_, extended_;
   uint32_t sequence_{};
   DetectionSettings settings_, settings_8bit_;
   int64_t bag_spokes_{};
+  bool saw_bag_source_{};
+  rclcpp::Publisher<std_msgs::msg::UInt64>::SharedPtr progress_;
   size_t bag_queue_limit_{};
   std::deque<Config::ConstSharedPtr> bag_configs_;
   std::deque<Spoke::UniquePtr> bag_queue_;
   std::chrono::steady_clock::time_point last_bag_input_{};
   uint64_t received_spokes_{}, rejected_spokes_{}, missing_cells_{},
       buffer_resets_{}, time_resets_{}, discarded_spokes_{}, deskew_skipped_{},
-      previous_losses_{};
+      previous_losses_{}, previous_drops_{}, clouds_generated_{},
+      empty_clouds_{}, points_generated_{};
   std::string timing_{"unknown"};
   rclcpp::Publisher<Diagnostics>::SharedPtr diagnostics_;
   rclcpp::TimerBase::SharedPtr report_timer_;

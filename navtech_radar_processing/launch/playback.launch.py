@@ -1,4 +1,5 @@
 """Play legacy bags, recorded FFT rotations, or vendor sensor products."""
+import os
 from pathlib import Path
 import subprocess
 
@@ -56,6 +57,7 @@ def start(context):
     vendor_topics = []
     canonical = {}
     bag_spokes = 0
+    legacy_spokes = 0
     road_cloud = False
     if bag:
         bag = str(Path(bag).expanduser())
@@ -70,6 +72,8 @@ def start(context):
                 if not entries[config_topic]['message_count'] or not bag_spokes:
                     raise ValueError('canonical radar playback requires a recorded configuration and spokes')
             vendor_topics = [] if bag_spokes else [t for t in entries if t in aliases]
+            if not (canonical or vendor_topics) and '/Navtech/FFTData' in entries:
+                legacy_spokes = entries['/Navtech/FFTData']['message_count']
             if '/radar_data/point_cloud' in vendor_topics:
                 files = info['relative_file_paths']
                 if len(files) == 1 and info['storage_identifier'] == 'sqlite3':
@@ -82,6 +86,8 @@ def start(context):
                 if road_cloud:
                     aliases['/radar_data/point_cloud'] = '/navtech_road_cloud_adapter/input'
     implementation = LaunchConfiguration('implementation').perform(context)
+    if (recorded_products or vendor_topics) and LaunchConfiguration('point_cloud_format').perform(context) == 'extended':
+        raise ValueError('point_cloud_format:=extended requires FFT input with source bins')
     sim_time = ParameterValue(LaunchConfiguration('use_sim_time'), value_type=bool)
 
     def param(name, kind=str):
@@ -90,10 +96,23 @@ def start(context):
     assembler_params = {
         'publish_point_cloud': param('cloud', bool), 'publish_scan': param('scan', bool),
         'deskew_fixed_frame': param('deskew_fixed_frame'), 'peak_selection': param('peak_selection'),
+        'point_cloud_format': param('point_cloud_format'),
+        'reliable_detections': param('reliable_detections', bool),
+        'azimuth_offset_degrees': param('azimuth_offset_degrees', float),
+        'min_range': param('min_range', float), 'max_range': param('max_range', float),
+        'intensity_threshold': param('intensity_threshold', int),
+        'cfar_training_cells': param('cfar_training_cells', int),
+        'cfar_guard_cells': param('cfar_guard_cells', int),
+        'cfar_threshold_offset': param('cfar_threshold_offset', float),
+        'min_peak_separation': param('min_peak_separation', float),
+        'max_points_per_spoke': param('max_points_per_spoke', int),
         'scan_selection': param('scan_selection'),
         'recorded_threshold_8bit': param('recorded_threshold_8bit', int),
         'recorded_cfar_offset_8bit': param('recorded_cfar_offset_8bit', float),
     }
+    pace = (legacy_spokes or bag_spokes) and IfCondition(LaunchConfiguration('pace_playback')).evaluate(context)
+    if pace:
+        assembler_params['pace_playback'] = True
     threads = LaunchConfiguration('detection_threads').perform(context)
     if threads:
         assembler_params['detection_threads'] = int(threads)
@@ -105,13 +124,19 @@ def start(context):
             assembler_params.update({'bag_spoke_count': bag_spokes, 'minimum_spokes': 1})
         else:
             stages.append(('navtech_radar_driver', 'legacy_bag_driver', 'LegacyBagDriver',
-                           {'frame_id': param('frame_id')}))
-        stages.extend([
-            ('navtech_radar_processing', 'fft_sweep_assembler', 'radar::SweepAssembler', assembler_params),
-            ('navtech_radar_processing', 'fft_sweep_visualizer', 'radar::SweepVisualizer',
-             {'robot_frame': param('robot_frame'), 'heading_frame': param('heading_frame')}),
-        ])
+                           {'frame_id': param('frame_id'), 'reliable_playback': bool(legacy_spokes)}))
+            if legacy_spokes:
+                assembler_params.update({'bag_spoke_count': legacy_spokes, 'minimum_spokes': 1,
+                                         'bag_source_topic': '/Navtech/FFTData'})
+        stages.append(('navtech_radar_processing', 'fft_sweep_assembler', 'radar::SweepAssembler', assembler_params))
+        if IfCondition(LaunchConfiguration('views')).evaluate(context):
+            stages.append(('navtech_radar_processing', 'fft_sweep_visualizer', 'radar::SweepVisualizer',
+                           {'robot_frame': param('robot_frame'), 'heading_frame': param('heading_frame'),
+                            'azimuth_offset_degrees': param('azimuth_offset_degrees', float)}))
     common = {'use_sim_time': sim_time}
+    # Give the other stages CPU time between bursts of parallel CFAR work.
+    # Never override a caller's explicit OpenMP waiting policy.
+    workers = {} if 'OMP_WAIT_POLICY' in os.environ else {'OMP_WAIT_POLICY': 'PASSIVE'}
     if stages and implementation == 'cpp_composed':
         components = [
             ComposableNode(package=pkg, plugin=plugin, name='navtech_' + exe,
@@ -121,9 +146,10 @@ def start(context):
         nodes = [ComposableNodeContainer(
             package='rclcpp_components', executable='component_container', name='navtech_container',
             namespace='', arguments=['--isolated', '--executor-type', 'events-cbg'], parameters=[{'thread_num': 1}],
+            additional_env=workers,
             composable_node_descriptions=components)]
     else:
-        nodes = [Node(package=pkg, executable=exe,
+        nodes = [Node(package=pkg, executable=exe, additional_env=workers if exe == 'fft_sweep_assembler' else {},
                       parameters=[common, params])
                  for pkg, exe, _, params in stages]
     fixed = LaunchConfiguration('frame_id').perform(context)
@@ -141,13 +167,20 @@ def start(context):
              parameters=[common], arguments=['-d', str(get_package_share_path('navtech_radar_processing')
                                                         / 'config' / rviz_profile),
                                                '-f', fixed]))
+    # A short recording can end before external readers discover a composed
+    # pipeline, even when the adapter and assembler already see each other.
+    delay = LaunchConfiguration('start_delay')
     if bag:
         topics = (list(canonical) if bag_spokes else ['/Navtech/Configuration_Topic', '/Navtech/FFTData'])
         topics = vendor_topics or [*topics, '/tf', '/tf_static']
-        args = [bag, '--rate', LaunchConfiguration('rate')]
+        args = [bag, '--rate', LaunchConfiguration('rate'), '--delay', delay]
         if bag_spokes:
             args.extend(['--canonical', config_topic, spoke_topic])
-        if road_cloud or bag_spokes:
+        if legacy_spokes:
+            args.append('--legacy')
+        if pace:
+            args.append('--pace-by-assembler')
+        if road_cloud or bag_spokes or legacy_spokes:
             args.append('--wait-for-all-acked')
         remaps = canonical or {t: aliases[t] for t in vendor_topics}
         nodes.append(Node(package='navtech_radar_driver', executable='bag_player',
@@ -157,7 +190,7 @@ def start(context):
     if recording:
         args = [recording, '--format', source_type, '--frame-id', LaunchConfiguration('frame_id'),
                 '--rate', LaunchConfiguration('rate'), '--max-gap', LaunchConfiguration('max_gap'),
-                '--limit', LaunchConfiguration('limit')]
+                '--limit', LaunchConfiguration('limit'), '--delay', delay]
         if not recorded_products:
             args.append('--wait-for-assembler')
         if LaunchConfiguration('use_sim_time').perform(context).lower() in ('true', '1'):
@@ -170,6 +203,10 @@ def start(context):
 def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument('bag', default_value='', description='ROS 2 bag directory, or empty for an external player.'),
+        DeclareLaunchArgument('start_delay', default_value='4.0',
+                              description='Discovery time in wall-clock seconds before bag or file playback.'),
+        DeclareLaunchArgument('pace_playback', default_value='false',
+                              description='Allow counted bag playback to wait when the assembler falls behind.'),
         DeclareLaunchArgument('recording', default_value='', description='Public radar file or dataset sequence directory.'),
         DeclareLaunchArgument('recording_format', default_value='auto', description='Override dataset layout detection.'),
         DeclareLaunchArgument('max_gap', default_value='0', description='Cap file replay gaps in source seconds (0 preserves gaps).'),
@@ -178,11 +215,29 @@ def generate_launch_description():
         DeclareLaunchArgument('detection_threads', default_value='', description='CFAR workers (default up to eight).'),
         DeclareLaunchArgument('peak_selection', default_value='cfar', choices=['cfar', 'threshold']),
         DeclareLaunchArgument('scan_selection', default_value='nearest', choices=['nearest', 'strongest']),
+        DeclareLaunchArgument('point_cloud_format', default_value='xyzi', choices=['xyzi', 'extended'],
+                              description='Extended points add acquisition time, range, source indices and flags.'),
+        DeclareLaunchArgument('reliable_detections', default_value='false',
+                              description='Offer reliable QoS on generated clouds and scans for reliable readers.'),
+        DeclareLaunchArgument('azimuth_offset_degrees', default_value='0.0',
+                              description='ROS yaw correction for cloud, scan and displays, in degrees.'),
+        DeclareLaunchArgument('min_range', default_value='2.0', description='Minimum detection range in metres.'),
+        DeclareLaunchArgument('max_range', default_value='200.0', description='Maximum detection range in metres.'),
+        DeclareLaunchArgument('intensity_threshold', default_value='22000'),
+        DeclareLaunchArgument('cfar_training_cells', default_value='16'),
+        DeclareLaunchArgument('cfar_guard_cells', default_value='4'),
+        DeclareLaunchArgument('cfar_threshold_offset', default_value='3000.0'),
+        DeclareLaunchArgument('min_peak_separation', default_value='0.5',
+                              description='Minimum separation between CFAR peaks on a spoke, in metres.'),
+        DeclareLaunchArgument('max_points_per_spoke', default_value='48',
+                              description='Strongest peaks retained per spoke in the cloud. Zero keeps all.'),
         DeclareLaunchArgument('recorded_threshold_8bit', default_value='24'),
         DeclareLaunchArgument('recorded_cfar_offset_8bit', default_value='12.0'),
         DeclareLaunchArgument('rate', default_value='1.0'),
         DeclareLaunchArgument('scan', default_value='true'),
         DeclareLaunchArgument('cloud', default_value='true'),
+        DeclareLaunchArgument('views', default_value='true',
+                              description='Start the sweep visualizer for the polar and Cartesian displays.'),
         DeclareLaunchArgument('rviz', default_value='false'),
         DeclareLaunchArgument('use_sim_time', default_value='true'),
         DeclareLaunchArgument('frame_id', default_value='navtech'),

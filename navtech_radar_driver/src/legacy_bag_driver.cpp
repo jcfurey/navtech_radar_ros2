@@ -33,7 +33,9 @@ public:
     const auto input_fft =
         param<std::string>("legacy_fft_topic", "/Navtech/FFTData");
     frame_ = param<std::string>("frame_id", "navtech");
-    const auto in_depth = param<int>("input_queue_depth", 512);
+    const auto reliable = param("reliable_playback", false);
+    const auto in_depth =
+        param<int>("input_queue_depth", reliable ? 2048 : 512);
     const auto out_depth = param<int>("output_queue_depth", 512);
     if (frame_.empty() || frame_.front() == '/' || in_depth < 1 ||
         out_depth < 1)
@@ -43,15 +45,23 @@ public:
         param<std::string>("configuration_topic",
                            "navtech_radar/configuration"),
         rclcpp::QoS(1).transient_local());
+    // The bundled finite player offers reliable input. Keep the default
+    // best-effort profile for external publishers and live-style streams.
+    auto input_qos = rclcpp::QoS(in_depth);
+    auto output_qos = rclcpp::QoS(out_depth);
+    if (!reliable) {
+      input_qos.best_effort();
+      output_qos.best_effort();
+    }
     spokes_ = create_publisher<Spoke>(
         param<std::string>("spoke_topic", "navtech_radar/fft/spoke"),
-        rclcpp::QoS(out_depth).best_effort());
+        output_qos);
     diagnostics_ = create_publisher<Diagnostics>("diagnostics", 10);
-    const auto qos = rclcpp::QoS(in_depth).best_effort();
     config_sub_ = create_subscription<LegacyConfig>(
-        input_config, qos, [this](const LegacyConfig &m) { configure(m); });
+        input_config, input_qos,
+        [this](const LegacyConfig &m) { configure(m); });
     fft_sub_ = create_subscription<LegacyFFT>(
-        input_fft, qos, [this](LegacyFFT::UniquePtr m) { adapt(*m); });
+        input_fft, input_qos, [this](LegacyFFT::UniquePtr m) { adapt(*m); });
     timer_ = create_wall_timer(std::chrono::seconds(1), [this]() { report(); });
   }
 

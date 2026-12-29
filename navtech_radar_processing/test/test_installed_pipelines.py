@@ -76,6 +76,38 @@ def test_installed_pipelines(mode, selection):
     np.testing.assert_allclose(points[1], [7.5, 0.0, 0, 65535], atol=1e-5)
 
 
+@pytest.mark.parametrize('limit,offset', [(48, 3000.0), (0, 3000.125)])
+def test_dense_parallel_cfar_matches_reference(limit, offset):
+    """Exercise multiple workers, full and short FFT blocks, and uncapped batches."""
+    cfg = nav_msg(range_resolution=0.125, AzimuthSamples=256, EncoderSize=4096,
+                  BinSize=1250, RangeInBins=513, ExpectedRotationRate=4)
+    rng = np.random.default_rng(350)
+    levels = rng.integers(0, 65536, (256, 513), dtype=np.uint16)
+    # Reuse worker scratch across empty, tied and saturated rows.
+    levels[::8] = 0
+    levels[1::8] = 65535
+    levels[2::8] = 1000
+    levels[2::8, 20:493:4] = 65535
+    rays = []
+    for tick in range(257):
+        row = tick % 256
+        ray = HighPrecisionFFTData(angle=row*360./256, azimuth=row*16, sweepCounter=tick,
+                                   size=513, data=array('H', levels[row].tobytes()))
+        ray.header.stamp.sec = 10
+        ray.header.stamp.nanosec = tick*250_000_000//256
+        rays.append(ray)
+    options = [f'max_points_per_spoke:={limit}', f'cfar_threshold_offset:={offset}']
+    with rclpy.init():
+        native = run_pipeline('cpp', cfg, [rays[:-1]], rays[-1],
+                              assembler_options=[*options, 'detection_threads:=4'])[0]
+        reference = run_pipeline('python', cfg, [rays[:-1]], rays[-1], assembler_options=options)[0]
+    compare(native, reference)
+    _, scan, cloud = native[0]
+    assert np.isnan(scan.ranges[0]) and np.isnan(scan.ranges[1])
+    assert scan.ranges[2] == 2.5
+    assert cloud.width > 256 * 24
+
+
 @pytest.mark.parametrize('suffix', ['', '_py'])
 def test_canonical_calibration_over_dds(suffix):
     cfg = RadarConfiguration(configuration_version=1, range_resolution=0.5, range_gain=2.0,
@@ -141,8 +173,8 @@ def test_canonical_calibration_over_dds(suffix):
         np.testing.assert_allclose(points[:, column, :2], radius * directions, atol=1e-6)
 
 
-@pytest.mark.parametrize('suffix', ['', '_py'])
-def test_strict_sweeps_and_motion_compensation(suffix):
+@pytest.mark.parametrize('suffix,extended', [('', False), ('_py', False), ('', True)])
+def test_strict_sweeps_and_motion_compensation(suffix, extended):
     # Each accepted ray measures 2 m. TF moves the radar by (3, 0, 3) m
     # and turns it 90 degrees relative to its initial, already rotated pose.
     ns = '/deskew_' + uuid4().hex
@@ -170,6 +202,8 @@ def test_strict_sweeps_and_motion_compensation(suffix):
         package = 'navtech_radar_processing'
         exe = comparison_command(package, 'fft_sweep_assembler', bool(suffix))
         cmd = [*exe, '--ros-args', '-r', '__ns:=' + ns]
+        if extended:
+            cmd += ['-p', 'point_cloud_format:=extended']
         for option in ['publish_scan:=true', 'publish_point_cloud:=true', 'publish_partial_sweeps:=false',
                        'deskew_fixed_frame:=' + fixed, 'min_range:=0.0',
                        'expected_spokes:=4', 'max_buffered_spokes:=4']:
@@ -232,8 +266,27 @@ def test_strict_sweeps_and_motion_compensation(suffix):
         phi = np.deg2rad(np.arange(4) * (30 - 90))
         expected = np.column_stack((np.arange(4) + 2*np.cos(phi), 2*np.sin(phi),
                                     np.arange(4), np.full(4, 30000)))
-        points = np.frombuffer(cloud.data, dtype='<f4').reshape(-1, 4)
+        from sensor_msgs_py.point_cloud2 import read_points
+        data = read_points(cloud)
+        points = np.column_stack([data[name] for name in ('x', 'y', 'z', 'intensity')])
         np.testing.assert_allclose(points, expected, atol=1e-5)
+        if extended:
+            # Source measurements remain in their original spoke coordinates.
+            np.testing.assert_array_equal(data['range'], 2)
+            np.testing.assert_array_equal(data['time'], np.arange(4) * 0.0625)
+            np.testing.assert_array_equal(data['encoder'], [0, 90, 180, 270])
+            np.testing.assert_array_equal(data['range_bin'], 4)
+            np.testing.assert_array_equal(data['sweep_row'], np.arange(4))
+            np.testing.assert_array_equal(data['flags'], 3)
+            # The TF stream ends at 10.1875 s. No later frame may be
+            # silently emitted with uncorrected coordinates.
+            wait(lambda: reports and reports[-1]['points_generated'] != '0'
+                 and reports[-1]['deskew_pending'] == '0')
+            dropped = int(reports[-1]['deskew_dropped'])
+            send(12)
+            wait(lambda: 12 in received['scan'] and int(reports[-1]['deskew_dropped']) == dropped + 1
+                 and reports[-1]['deskew_pending'] == '0')
+            assert 12 not in received['point_cloud']
         send(11, azimuths=[90]*5)
         wait(lambda: reports and int(reports[-1]['buffer_resets']) > 0)
         for key in ('missing_bearing_cells', 'rejected_spokes', 'time_resets', 'discarded_buffered_spokes'):

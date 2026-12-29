@@ -3,6 +3,7 @@ project(navtech_radar_driver)
 
 find_package(ament_cmake REQUIRED)
 find_package(sensor_msgs REQUIRED)
+find_package(std_msgs REQUIRED)
 find_package(rosgraph_msgs REQUIRED)
 find_package(rosbag2_transport REQUIRED)
 find_package(OpenCV REQUIRED COMPONENTS core imgcodecs)
@@ -46,7 +47,8 @@ target_link_libraries(recording_player PRIVATE rclcpp::rclcpp
 add_executable(road_cloud_adapter src/road_cloud_adapter.cpp)
 target_link_libraries(road_cloud_adapter PRIVATE rclcpp::rclcpp sensor_msgs::sensor_msgs__rosidl_typesupport_cpp)
 add_executable(bag_player src/bag_player.cpp)
-target_link_libraries(bag_player PRIVATE rosbag2_transport::rosbag2_transport)
+target_link_libraries(bag_player PRIVATE rosbag2_transport::rosbag2_transport
+  std_msgs::std_msgs__rosidl_typesupport_cpp)
 install(TARGETS recording_player road_cloud_adapter bag_player DESTINATION lib/${PROJECT_NAME})
 
 if(BUILD_TESTING)

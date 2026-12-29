@@ -17,6 +17,7 @@
   <depend>rcl_interfaces</depend>
   <test_depend>rclpy</test_depend>
   <depend>sensor_msgs</depend>
+  <depend>std_msgs</depend>
   <depend>diagnostic_msgs</depend>
   <depend>libopencv-dev</depend>
   <depend>tf2</depend>
@@ -29,6 +30,7 @@
   <exec_depend>launch_ros</exec_depend>
   <exec_depend>navtech_radar_driver</exec_depend>
   <test_depend>ros2bag</test_depend>
+  <test_depend>rosbag2_py</test_depend>
   <exec_depend>rosbag2_transport</exec_depend>
   <exec_depend>rosbag2_storage_mcap</exec_depend>
   <exec_depend>rosbag2_storage_sqlite3</exec_depend>

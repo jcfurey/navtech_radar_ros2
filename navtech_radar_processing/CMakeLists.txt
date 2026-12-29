@@ -7,6 +7,7 @@ find_package(rclcpp REQUIRED)
 find_package(rclcpp_components REQUIRED)
 find_package(navtech_radar_msgs REQUIRED)
 find_package(sensor_msgs REQUIRED)
+find_package(std_msgs REQUIRED)
 find_package(diagnostic_msgs REQUIRED)
 find_package(rcl_interfaces REQUIRED)
 find_package(OpenMP REQUIRED COMPONENTS CXX)
@@ -24,6 +25,7 @@ target_link_libraries(fft_sweep_assembler_component PRIVATE
   rclcpp::rclcpp
   navtech_radar_msgs::navtech_radar_msgs__rosidl_typesupport_cpp
   sensor_msgs::sensor_msgs__rosidl_typesupport_cpp
+  std_msgs::std_msgs__rosidl_typesupport_cpp
   diagnostic_msgs::diagnostic_msgs__rosidl_typesupport_cpp
   rcl_interfaces::rcl_interfaces__rosidl_typesupport_cpp
 )
@@ -49,9 +51,16 @@ install(DIRECTORY config launch DESTINATION share/${PROJECT_NAME}
 if(BUILD_TESTING)
   find_package(ament_cmake_ros REQUIRED)
   find_package(ament_cmake_pytest REQUIRED)
+  add_executable(test_point_cloud test/test_point_cloud.cpp)
+  target_include_directories(test_point_cloud PRIVATE src)
+  target_compile_features(test_point_cloud PRIVATE cxx_std_17)
+  target_link_libraries(test_point_cloud PRIVATE
+    navtech_radar_msgs::navtech_radar_msgs__rosidl_typesupport_cpp
+    sensor_msgs::sensor_msgs__rosidl_typesupport_cpp)
+  add_test(NAME test_point_cloud COMMAND test_point_cloud)
   ament_add_ros_isolated_pytest_test(test_fft_sweep_assembler test
     APPEND_ENV PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/test/reference:${CMAKE_CURRENT_SOURCE_DIR}/../navtech_radar_driver/test/reference:${CMAKE_CURRENT_SOURCE_DIR}/../tools
-    TIMEOUT 90
+    TIMEOUT 150
   )
 endif()
 

@@ -35,10 +35,10 @@ public:
     if (robot_.find('/') == 0 || heading_.find('/') == 0)
       throw std::invalid_argument("TF frame names must have no leading slash");
     polar_ = create_publisher<Image>(
-        param<std::string>("polar_topic", "navtech_radar/fft/display"), 1);
+        param<std::string>("polar_topic", "navtech_radar/fft/display"), 4);
     cartesian_ = create_publisher<Image>(
         param<std::string>("cartesian_topic", "navtech_radar/fft/cartesian"),
-        1);
+        4);
     configs_ = create_subscription<Config>(
         param<std::string>("configuration_topic",
                            "navtech_radar/configuration"),
